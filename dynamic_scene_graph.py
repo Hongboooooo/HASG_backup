@@ -13,15 +13,15 @@ import traceback
 from grounded_sam2_tracking_chain_link import IncrementalObjectTracker
 
 from scipy.spatial.transform import Rotation
-from scipy.ndimage import binary_erosion
-from sklearn.cluster import DBSCAN
-from skimage.morphology import binary_dilation, disk
+# from scipy.ndimage import binary_erosion
+# from sklearn.cluster import DBSCAN
+# from skimage.morphology import binary_dilation, disk
 import open3d as o3d
 from scipy.spatial import KDTree
 
-from io import BytesIO
+# from io import BytesIO
 from openai import OpenAI
-import base64
+# import base64
 
 from PIL import Image
 
@@ -34,7 +34,8 @@ from datetime import datetime
 from typing import Dict, List, Tuple
 
 from multi_process_query import VLMModule
-
+from cuml.cluster import DBSCAN as cuDBSCAN
+import cupy as cp
 
 class DynamicSceneGraph():
     def __init__(self):
@@ -66,14 +67,25 @@ class DynamicSceneGraph():
         self.rgb_height = 360
         self.rgb_weight = 640
         
-            # Parameter settings
-        self.output_dir = "./outputs/dynamic_scene_graph/"
+        # Parameter settings
         # self.detection_prompt = "person. table. chair. refrigerator. bucket. bin. device. computer. lamp. controller. bag."
         # self.detection_prompt = "person. chair. cup. guitar."
-        self.detection_prompt = "person. cup. jar."
+        self.detection_prompt = "person. chair. bottle."
         # self.detection_prompt = "person. chair."
         # self.detection_prompt = "person. cleaning agent."
         # self.detection_prompt = "person."
+        self.get_query = "none"
+
+        self.D_sum_time_accu = 0
+        self.E_sum_time_accu = 0
+        self.G_time_accu = 0
+        self.detection_time_accu = 0
+        self.total_time_accu = 0
+
+        # 生成随机大质数，减少哈希冲突
+        self.P1 = cp.int64(73856093)
+        self.P2 = cp.int64(19349663)
+        self.P3 = cp.int64(83492791)
 
         self.objects = []
         self.persons = []
@@ -86,17 +98,15 @@ class DynamicSceneGraph():
         self.observed_persons = {}
         self.object_tracking_dict = {}
         self.tracking_remove_dict = {}
-        self.touch_count_record_matrix = np.zeros((1,1))
-        self.touch_count_record_dict = {}
+        self.contact_count_record_matrix = np.zeros((1,1))
+        self.contact_count_record_dict = {}
         self.static_active_threshold = 6
         self.static_query_count = 3
         self.static_interaction_extract_threshold = 9
-        self.touch_count_ceiling = self.static_active_threshold + self.static_query_count + self.static_interaction_extract_threshold
+        self.contact_count_ceiling = self.static_active_threshold + self.static_query_count + self.static_interaction_extract_threshold
 
         self.save_flag = 0
         self.max_total_time = 0
-
-        os.makedirs(self.output_dir, exist_ok=True)
 
         print("start initializing Grounded SAM2")
 
@@ -112,19 +122,20 @@ class DynamicSceneGraph():
         )
         self.tracker.set_prompt(self.detection_prompt)
 
-        # self.llm_name = "gpt-4.1-2025-04-14"
-        # self.vlm_name = "gpt-4.1-2025-04-14"
-        # self.api_key = ""
-        # self.base_url = "https://api.openai.com/v1/"
-        # self.LLM_client = OpenAI(api_key=self.api_key, base_url=self.base_url)
-        # self.VLM_client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+        self.llm_name = "gpt-4.1-2025-04-14"
+        self.vlm_name = "gpt-4.1-2025-04-14"
+        self.api_key = ""
+        self.base_url = "https://api.openai.com/v1/"
+        self.LLM_client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+        self.VLM_client = OpenAI(api_key=self.api_key, base_url=self.base_url)
 
         # self.processor = ThreadPoolExecutor(max_workers=1)
 
-        self.img_save_path = f"./outputs/observation/"
-        if os.path.exists(self.img_save_path):
-            shutil.rmtree(self.img_save_path)
-        os.makedirs(self.img_save_path, exist_ok=True)
+        # self.img_save_path = f"./outputs/observation/"
+        # if os.path.exists(self.img_save_path):
+        #     shutil.rmtree(self.img_save_path)
+        # os.makedirs(self.img_save_path, exist_ok=True)
+
         self.scene = "MPMMO-B"
         self.objects_save_path = f"./outputs/{self.scene}/objects/"
         self.persons_save_path = f"./outputs/{self.scene}/persons/"
@@ -135,7 +146,7 @@ class DynamicSceneGraph():
         os.makedirs(self.interactions_save_path, exist_ok=True)
         os.makedirs(f"{self.observations_save_path}/mask", exist_ok=True)
         os.makedirs(f"{self.observations_save_path}/rgb", exist_ok=True)
-        os.makedirs(f"{self.observations_save_path}/touch", exist_ok=True)
+        os.makedirs(f"{self.observations_save_path}/contact", exist_ok=True)
 
         current_timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         self.interaction_folder_name_with_time = f"interactions_{current_timestamp}"
@@ -237,9 +248,9 @@ class DynamicSceneGraph():
         points = points[points[:,2]>=self.pc_altitude_threshold]
         if caption == "person":
             # points = self.keep_largest_cluster_dbscan(point_cloud=points, eps=0.05)
-            points = self.remove_small_clusters(point_cloud=points, eps=0.05, min_cluster_size=200)
+            points = self.remove_small_clusters_fast(point_cloud=points, eps=0.05, min_cluster_size=200)
         else:
-            points = self.remove_small_clusters(point_cloud=points, eps=0.05, min_cluster_size=min_cluster_size)
+            points = self.remove_small_clusters_fast(point_cloud=points, eps=0.05, min_cluster_size=min_cluster_size)
             
         
         return points
@@ -275,6 +286,23 @@ class DynamicSceneGraph():
         return point_cloud[labels == largest_label]
 
 
+    def keep_largest_cluster_dbscan_fast(points, eps=0.05, min_samples=10):
+        # cuML DBSCAN（运行在 Orin GPU 上）
+        clusterer = cuDBSCAN(eps=eps, min_samples=min_samples)
+        labels = clusterer.fit_predict(points)
+
+        # 排除噪声点
+        valid = labels[labels != -1]
+        if len(valid) == 0:
+            return points
+
+        # 找最大聚类
+        unique, counts = np.unique(valid, return_counts=True)
+        largest = unique[np.argmax(counts)]
+
+        return points[labels == largest]
+
+
     def remove_small_clusters(self, point_cloud, eps=0.1, min_points=10, min_cluster_size=50):
         """
         删除点云中小于 min_cluster_size 的聚类（基于 DBSCAN）。
@@ -300,6 +328,28 @@ class DynamicSceneGraph():
         valid_clusters = cluster_ids[(cluster_sizes >= min_cluster_size) & (cluster_ids != -1)]  # 排除噪声点 (-1)
         filter_mask = np.isin(labels, valid_clusters)
         
+        return point_cloud[filter_mask]
+    
+    def remove_small_clusters_fast(self, point_cloud, eps=0.05, min_points=10, min_cluster_size=50):
+        """
+        删除点云中小聚类，基于 cuML GPU DBSCAN（兼容 Jetson）
+        """
+
+        # -------- 1. cuML DBSCAN (GPU) --------
+        db = cuDBSCAN(eps=eps, min_samples=min_points)
+
+        labels = db.fit_predict(point_cloud)
+
+        # -------- 2. 排除噪声 --------
+        cluster_ids, cluster_sizes = np.unique(labels, return_counts=True)
+
+        valid_clusters = cluster_ids[
+            (cluster_sizes >= min_cluster_size) &
+            (cluster_ids != -1)
+        ]
+
+        # -------- 3. 过滤 --------
+        filter_mask = np.isin(labels, valid_clusters)
         return point_cloud[filter_mask]
     
     def remove_small_clusters_dynamic_adjust(self, point_cloud, eps=0.1, min_points=10, threshold_ratio=0.1, method='median'):
@@ -492,11 +542,32 @@ class DynamicSceneGraph():
         # 转回 numpy (放回CPU)
         return down_pcd.point["positions"].cpu().numpy()
 
+    def voxel_downsample_cuml_optimized(self, points, voxel_size=0.01):
+        """
+        优化的 cuML 体素下采样版本
+        """
+        
+        points_gpu = cp.asarray(points, dtype=cp.float32)
+        
+        # 预计算体素哈希
+        voxel_coords = cp.floor(points_gpu / voxel_size).astype(cp.int32)
+        
+        # 使用质数哈希减少冲突
+        primes = cp.array([73856093, 19349663, 83492791], dtype=cp.int64)
+        voxel_hash = cp.sum(voxel_coords * primes, axis=1)
+        
+        # 使用 cupy 的 unique 函数
+        _, indices = cp.unique(voxel_hash, return_index=True)
+        
+        result = points_gpu[indices]
+        
+        return cp.asnumpy(result)
+
     def _try_merge_pointcloud(
             self, 
             new_points, 
             known_points, 
-            dist_threshold=0.01, 
+            dist_threshold=0.02, 
             min_overlap_ratio=0.3,
             keep_size = 1000,
         ):
@@ -513,7 +584,7 @@ class DynamicSceneGraph():
 
         if overlap_ratio >= min_overlap_ratio:
             merged_points = np.vstack([known_points, new_points])
-            sampled_points = self.voxel_downsample(merged_points, 0.02)
+            sampled_points = self.voxel_downsample_cuml_optimized(merged_points, 0.02)
             return sampled_points
 
         else:
@@ -858,21 +929,21 @@ class DynamicSceneGraph():
                 oi["point_cloud"] = self.remove_small_clusters_dynamic_adjust(oi["point_cloud"], eps=0.1, min_points=10, threshold_ratio=0.6, method='mean')
                     
 
-    # def get_llm_response(self, prompt):
-    #     # print(">>>>>>>>>LLM_sent_message>>>>>>>>>\n", prompt)
-    #     # print(">>>>>>>>>LLM_sent_message>>>>>>>>>")
-    #     chat_completion = self.LLM_client.chat.completions.create(
-    #         messages=[
-    #             {
-    #                 'role': 'user',
-    #                 'content': prompt,
-    #             }
-    #         ],
-    #         model=self.llm_name,
-    #     )
-    #     # print("<<<<<<<<<LLM_reponse<<<<<<<<<\n", chat_completion.choices[0].message.content)
-    #     # print("<<<<<<<<<LLM_reponse<<<<<<<<<")
-    #     return chat_completion.choices[0].message.content
+    def get_llm_response(self, prompt):
+        # print(">>>>>>>>>LLM_sent_message>>>>>>>>>\n", prompt)
+        # print(">>>>>>>>>LLM_sent_message>>>>>>>>>")
+        chat_completion = self.LLM_client.chat.completions.create(
+            messages=[
+                {
+                    'role': 'user',
+                    'content': prompt,
+                }
+            ],
+            model=self.llm_name,
+        )
+        # print("<<<<<<<<<LLM_reponse<<<<<<<<<\n", chat_completion.choices[0].message.content)
+        # print("<<<<<<<<<LLM_reponse<<<<<<<<<")
+        return chat_completion.choices[0].message.content
     
     # def get_vlm_response(self, prompt, image):
     #     buffered = BytesIO()
@@ -1009,18 +1080,17 @@ class DynamicSceneGraph():
 
         # print(f"person_boxes: {person_boxes} | object_boxes: {object_boxes}")
 
-        touch_matrix = self.batch_compute_iou_person(person_boxes, object_boxes, person_boxes_extend=[0.1,0.1,0.1])
+        contact_matrix = self.batch_compute_iou_person(person_boxes, object_boxes, person_boxes_extend=[0.1,0.1,0.1])
 
         spatial_matrix = self.batch_compute_iou_person(person_boxes, object_boxes, person_boxes_extend=[1,1,1], object_boxes_scale=1)
 
         communicate_matrix = self.batch_compute_iou_person(person_boxes, person_boxes, person_boxes_extend=[0.5,0.5,0.5], object_boxes_extend=[0.5,0.5,0.5])
         np.fill_diagonal(communicate_matrix, 0)
-        # print("touch_matrix:", touch_matrix)
+        # print("contact_matrix:", contact_matrix)
 
         self.edges = []
 
-        touch_object_list = {}
-        untouch_object_list = {}
+        contact_object_list = {}
 
         near_object_list = {}
         far_object_list = {}
@@ -1028,7 +1098,7 @@ class DynamicSceneGraph():
         communicate_list = {}
 
         prepare_to_remove_tracking = {}
-        touch_count_matrix = np.zeros((len(self.persons), len(self.objects)))
+        contact_count_matrix = np.zeros((len(self.persons), len(self.objects)))
 
         print("person_tid_to_idx:", person_tid_to_mat_idx)
         for per_idx, person in enumerate(self.persons):
@@ -1038,15 +1108,14 @@ class DynamicSceneGraph():
 
                 per_mat_idx = person_tid_to_mat_idx[per_tid]
 
-                touch_object_list[per_tid] = [idx for idx, ti in enumerate(touch_matrix[per_mat_idx]) if ti > 0]
-                untouch_object_list[per_tid] = [idx for idx, ti in enumerate(touch_matrix[per_mat_idx]) if ti <= 0]
+                contact_object_list[per_tid] = [idx for idx, ti in enumerate(contact_matrix[per_mat_idx]) if ti > 0]
                 
                 near_object_list[per_tid] = [idx for idx, ni in enumerate(spatial_matrix[per_mat_idx]) if ni > 0]
                 far_object_list[per_tid] = [idx for idx, ti in enumerate(spatial_matrix[per_mat_idx]) if ti <= 0]
                 
                 communicate_list[per_tid] = [idx for idx, ci in enumerate(communicate_matrix[per_mat_idx]) if ci > 0]
 
-                # print("touch_object_list:", touch_object_list)
+                # print("contact_object_list:", contact_object_list)
 
                 # compute person's speed
                 if (observation_idx-1) in person["point_cloud"]:
@@ -1058,20 +1127,20 @@ class DynamicSceneGraph():
                 self.persons[per_idx]["speed"] = scalar_speed
 
                 # speed mask for interaction edges between persons and static objects 
-                for touch_idx in touch_object_list[per_tid]:
-                    relative_speed = persons_speed[per_idx] - objects_speed[touch_idx]
+                for contact_idx in contact_object_list[per_tid]:
+                    relative_speed = persons_speed[per_idx] - objects_speed[contact_idx]
                     scalar_relative_speed = np.linalg.norm(relative_speed)
                     
                     if scalar_relative_speed <= 0.1: 
-                        touch_count_matrix[per_idx, touch_idx] = 1
+                        contact_count_matrix[per_idx, contact_idx] = 1
 
                 # record person touched objects
-                for touch_idx in touch_object_list[per_tid]:
-                    if self.observation_step in self.objects[touch_idx]["point_cloud"].keys():
-                        if self.observation_step not in self.objects[touch_idx]["touch_person"]:
-                            self.objects[touch_idx]["touch_person"][self.observation_step] = [per_idx]
+                for contact_idx in contact_object_list[per_tid]:
+                    if self.observation_step in self.objects[contact_idx]["point_cloud"].keys():
+                        if self.observation_step not in self.objects[contact_idx]["touch_person"]:
+                            self.objects[contact_idx]["touch_person"][self.observation_step] = [per_idx]
                         else:
-                            self.objects[touch_idx]["touch_person"][self.observation_step].append(per_idx)
+                            self.objects[contact_idx]["touch_person"][self.observation_step].append(per_idx)
 
                 # distance vote to remove tracking objects far away from persons
                 for ut_idx in far_object_list[per_tid]:
@@ -1083,15 +1152,15 @@ class DynamicSceneGraph():
                         prepare_to_remove_tracking[obj_tid] += 1
         
         # update touch record matrix
-        tcmi = np.zeros_like(touch_count_matrix)
-        row_count = self.touch_count_record_matrix.shape[0]
-        col_count = self.touch_count_record_matrix.shape[1]
-        tcmi[0:row_count, 0:col_count] = self.touch_count_record_matrix
-        tcmi[touch_count_matrix==0] = 0
-        self.touch_count_record_matrix = tcmi + touch_count_matrix
-        self.touch_count_record_matrix[self.touch_count_record_matrix > self.touch_count_ceiling] = self.touch_count_ceiling
+        tcmi = np.zeros_like(contact_count_matrix)
+        row_count = self.contact_count_record_matrix.shape[0]
+        col_count = self.contact_count_record_matrix.shape[1]
+        tcmi[0:row_count, 0:col_count] = self.contact_count_record_matrix
+        tcmi[contact_count_matrix==0] = 0
+        self.contact_count_record_matrix = tcmi + contact_count_matrix
+        self.contact_count_record_matrix[self.contact_count_record_matrix > self.contact_count_ceiling] = self.contact_count_ceiling
 
-        self.touch_count_record_dict[observation_idx] = self.touch_count_record_matrix.copy()
+        self.contact_count_record_dict[observation_idx] = self.contact_count_record_matrix.copy()
 
 
         # remove tracking objects far away from all persons
@@ -1310,16 +1379,16 @@ class DynamicSceneGraph():
 
                 
     def interaction_record(self, rgb, segmentation_mask, observation_step):
-        for pi in range(self.touch_count_record_matrix.shape[0]):
-            for oi in range(self.touch_count_record_matrix.shape[1]):
-                if self.touch_count_record_matrix[pi][oi] >= self.static_active_threshold:
+        for pi in range(self.contact_count_record_matrix.shape[0]):
+            for oi in range(self.contact_count_record_matrix.shape[1]):
+                if self.contact_count_record_matrix[pi][oi] >= self.static_active_threshold:
                     last_observation_idx = self.persons[pi]["image_idx"][-1]
                     if last_observation_idx in self.objects[oi]["detect_idx"]:
 
                         per_id = self.persons[pi]["id"]
                         obj_id = self.objects[oi]["id"]
 
-                        if self.touch_count_record_matrix[pi][oi] < (self.static_active_threshold + self.static_query_count):
+                        if self.contact_count_record_matrix[pi][oi] < (self.static_active_threshold + self.static_query_count):
                             person_mask = (segmentation_mask[...,None] == self.persons[pi]["detect_idx"][last_observation_idx]).any(axis=-1)
                             object_mask = (segmentation_mask[...,None] == self.objects[oi]["detect_idx"][last_observation_idx]).any(axis=-1)
                             interaction_mask = person_mask | object_mask
@@ -1335,7 +1404,7 @@ class DynamicSceneGraph():
                             #     prompt=f"Here is a concatenated photo. The top half of the concatenated photo shows the segmentation of one object and one person who maybe have an interaction relation with this object. The lower half of the concatenated photo shows the original image from which the segmentation comes. According to the concatenated photo, determine the interaction between the object and the human. If the interaction can be clearly defined, then only reply brief words, such as \"watching\", \"lie on\", \"read\" etc. If no clear interaction, only reply \"no\""
                             # )
 
-                            Image.fromarray(concatenated_image).save(f"{self.observations_save_path}/touch/{last_observation_idx}_{per_id}_{obj_id}_no.png")
+                            Image.fromarray(concatenated_image).save(f"{self.observations_save_path}/contact/{last_observation_idx}_{per_id}_{obj_id}_no.png")
 
                             # new_edge = {
                             #     "start_end":self.persons[pi]["aabbox"][last_observation_idx][:3],
@@ -1619,7 +1688,7 @@ class DynamicSceneGraph():
                 continue
 
             D_start_time = time.time()
-            sampled_points = self.voxel_downsample(points, 0.02)
+            sampled_points = self.voxel_downsample_cuml_optimized(points, 0.02)
             D_end_time = time.time()
             D_time = D_end_time - D_start_time
             D_sum_time += D_time
@@ -1656,9 +1725,9 @@ class DynamicSceneGraph():
             # print("F time:", F_time)
             # print(f"object id {obj_id} step F:")
 
-        # print(">>>->>>->>> D sum time:", D_sum_time)
-        # print(">>>->>>->>> E sum time:", E_sum_time)
-        # print(">>>->>>->>> F sum time:", F_sum_time)
+        print(">>>->>>->>> D sum time:", D_sum_time)
+        print(">>>->>>->>> E sum time:", E_sum_time)
+        print(">>>->>>->>> F sum time:", F_sum_time)
 
         # print(">>>->>>->>> detections:")
         # for i, det in enumerate(detections):
@@ -1672,14 +1741,14 @@ class DynamicSceneGraph():
         G_time = G_end_time - G_start_time
         # print(">>>->>>->>> G time:", G_time)
 
-        print("<><><><><><> amount amount amount of self.objects:", len(self.objects))
-        for oi in self.objects:
-            obj_id = oi["id"]
-            trk_id = oi["track_id"]
-            obj_cloud_record = oi["point_cloud"].keys()
-            touch_person = oi["touch_person"]
-            print(f"    Object: name: {obj_id} | track_id: {trk_id} \n        | cloud_record: {obj_cloud_record} \n        | touch_person: {touch_person}")
-        print("<><><><><><> object_idx_to_track_id:", self.object_tracking_dict)
+        # print("<><><><><><> amount amount amount of self.objects:", len(self.objects))
+        # for oi in self.objects:
+        #     obj_id = oi["id"]
+        #     trk_id = oi["track_id"]
+        #     obj_cloud_record = oi["point_cloud"].keys()
+        #     touch_person = oi["touch_person"]
+        #     print(f"    Object: name: {obj_id} | track_id: {trk_id} \n        | cloud_record: {obj_cloud_record} \n        | touch_person: {touch_person}")
+        # print("<><><><><><> object_idx_to_track_id:", self.object_tracking_dict)
 
         # print("self.observed_persons:", self.observed_persons)
 
@@ -1689,25 +1758,27 @@ class DynamicSceneGraph():
 
         self.check_spatial_condition(rgb, segmentation_mask, self.observation_step)
 
-        print("Static Static Touch Touch")
-        for pi in range(self.touch_count_record_matrix.shape[0]):
-            for oi in range(self.touch_count_record_matrix.shape[1]):
-                if self.touch_count_record_matrix[pi][oi] > 0:
-                    per_id = self.persons[pi]["id"]
-                    obj_id = self.objects[oi]["id"]
-                    print(f"    >>>>>> person {per_id} touch {obj_id} | {self.touch_count_record_matrix[pi][oi]} times")
+        # print("Static Static Touch Touch")
+        # for pi in range(self.contact_count_record_matrix.shape[0]):
+        #     for oi in range(self.contact_count_record_matrix.shape[1]):
+        #         if self.contact_count_record_matrix[pi][oi] > 0:
+        #             per_id = self.persons[pi]["id"]
+        #             obj_id = self.objects[oi]["id"]
+        #             print(f"    >>>>>> person {per_id} touch {obj_id} | {self.contact_count_record_matrix[pi][oi]} times")
 
-        print("rrrrrrrrr self.tracking_remove_dict:", self.tracking_remove_dict)
-
-
-        self.interaction_record(rgb, segmentation_mask, self.observation_step)
+        # print("rrrrrrrrr self.tracking_remove_dict:", self.tracking_remove_dict)
 
 
-        if self.observation_step <= self.save_flag:
+        # self.interaction_record(rgb, segmentation_mask, self.observation_step)
+
+
+        if self.get_query == "none":
             np.save(f"{self.observations_save_path}/mask/{self.observation_step}.npy", segmentation_mask)
             np.save(f"{self.observations_save_path}/rgb/{self.observation_step}.npy", rgb)
 
-        if self.observation_step == self.save_flag:
+        if self.get_query != "none":
+
+            # record interactions and nodes' information
             for oi in self.objects:
                 object_id = oi["id"]
                 with open(f"{self.objects_save_path}/{object_id}.pkl", "wb") as f:
@@ -1720,17 +1791,14 @@ class DynamicSceneGraph():
                         pickle.dump(pi, f)
                 print(f"Saved person {person_id}")
 
-            with open(f"{self.interactions_save_path}/touch_record.pkl", "wb") as f:
-                        pickle.dump(self.touch_count_record_dict, f)
-            print(f"Saved touch record")
+            with open(f"{self.interactions_save_path}/contact_records.pkl", "wb") as f:
+                        pickle.dump(self.contact_count_record_dict, f)
+            print(f"Saved contact record")
 
+            # extract semantic information
+            touch_record = self.process_touches()
 
-        
-        if self.observation_step == self.save_flag:
-
-            contact_record = self.process_touches()
-
-            touch_record = self.extract_static_contacts(self.touch_count_record_dict, self.touch_count_ceiling)
+            contact_record = self.extract_static_contacts(self.contact_count_record_dict, self.contact_count_ceiling)
 
             all_persons = [pi["id"] for pi in self.persons]
             all_objects = [oi["id"] for oi in self.objects]
@@ -1738,24 +1806,62 @@ class DynamicSceneGraph():
             record = {}
             record["Known persons"] = all_persons
             record["Known objects"] = all_objects
-            record["Known interactions"] = contact_record + touch_record
+            record["Known interactions"] = touch_record + contact_record
 
             # 保存为 JSON 文件
-            with open("interaction_records.json", "w") as f:
+            with open(f"{self.interactions_save_path}/interaction_records.json", "w") as f:
                 json.dump(record, f, indent=2)
 
             print(json.dumps(record, indent=2))
 
+            
+
+            # query LLM to get target object
+            feed_prompt = f"This is a human object interaction record: \"{record}\". The query is \"{self.get_query}\". What is the target object? Only reply the name of the object."
+            print("feed_prompt:", feed_prompt)
+            
+            response = self.get_llm_response(
+                prompt=feed_prompt
+            )
+            target_object = response.strip().lower()
+            print("target_object:", target_object)
+
+            # get target object's position
+            for oi, obj in enumerate(self.objects):
+                if obj["id"] == target_object:
+                    obj_bbox_center = obj["aabbox"][:3]
+                    print(f"<<--<< Target Object Position >>-->> {obj_bbox_center}")
+
+            np.save("./outputs/target_object_position.npy", np.asarray(obj_bbox_center))
+            print(f"<<--<< Saved Target Object Position at \"./outputs/target_object_position.npy\"")
+
 
         total_time = time.time() - start_time
         other_time = total_time - detection_time
+
+        
+        self.observation_step += 1
 
         if total_time > self.max_total_time:
             self.max_total_time = total_time
         print(f"[Frame {self.observation_step}] Max Total Time: {self.max_total_time}")
         print(f"[Frame {self.observation_step}] Processing frame total time: {total_time} | detection time: {detection_time} | other time: {other_time} | Detected instances amount: {detected_amount}")
 
-        self.observation_step += 1
+        self.D_sum_time_accu += D_sum_time
+        self.E_sum_time_accu += E_sum_time
+        self.G_time_accu += G_time
+        self.detection_time_accu += detection_time
+        self.total_time_accu += total_time
+        D_sum_time_average = self.D_sum_time_accu / self.observation_step
+        print(f"[Frame {self.observation_step}] D_sum_time_average: {D_sum_time_average}")
+        E_sum_time_average = self.E_sum_time_accu / self.observation_step
+        print(f"[Frame {self.observation_step}] E_sum_time_average: {E_sum_time_average}")
+        G_time_average = self.G_time_accu / self.observation_step
+        print(f"[Frame {self.observation_step}] G_time_average: {G_time_average}")
+        detection_time_average = self.detection_time_accu / self.observation_step
+        print(f"[Frame {self.observation_step}] detection_time_average: {detection_time_average}")
+        total_time_average = self.total_time_accu / self.observation_step
+        print(f"[Frame {self.observation_step}] total_time_average: {total_time_average}")
 
     def off_line_instance_load(self):
         object_files = os.listdir(self.objects_save_path)
@@ -1802,8 +1908,8 @@ class DynamicSceneGraph():
             print(f"[off_line_instance_load] Loaded person {person_id}")
     
     def build_dynamic_scene_graph(self, observations):
-        run_mode = "off_line"
-        self.save_flag = 385 # 260 for MPMMO & SPMMO-A | 195 for SPMMO-B
+        run_mode = "on_line"
+        self.save_flag = 386 # 260 for MPMMO & SPMMO-A | 195 for SPMMO-B
         spatial_mode = "goal"
         refine_interaction = False
         interaction_record_name = "interactions_2025-08-04_12-11-54"
@@ -1851,60 +1957,3 @@ class DynamicSceneGraph():
             print(f"Error build dynamic scene graph: {str(e)}")
             print(traceback.format_exc())
             return
-        
-def main():
-    # Example usage
-    dsg = DynamicSceneGraph()
-    max_frames = 500
-    data_path = "./sim_data/hospital_tri"
-
-    try:
-        frame_idx = 0
-        while True:
-
-            rgb = cv2.imread(f"{data_path}/rgb/{frame_idx}.jpg")
-            depth = np.load(f"{data_path}/depth/{frame_idx}.npy")
-            transl = np.load(f"{data_path}/cam_transl/{frame_idx}.npy")
-            quat = np.load(f"{data_path}/cam_quat/{frame_idx}.npy")
-            
-            observations = {}
-
-            observations['rgb'] = rgb.astype(np.uint8)
-            observations['depth'] = depth.astype(np.float32).squeeze()
-            observations['transl'] = transl
-            observations['quat'] = quat
-            observations['fx'] = 458.1245542807029
-            observations['fy'] = 458.1245542807029
-            observations['cx'] = 640.0
-            observations['cy'] = 360.0
-
-            dsg.build_dynamic_scene_graph(observations)
-            # if process_image is None or not isinstance(process_image, np.ndarray):
-            #     print(f"[Warning] Skipped frame {frame_idx} due to empty result.")
-            #     frame_idx += 1
-            #     continue
-
-            # process_image_bgr = cv2.cvtColor(process_image, cv2.COLOR_RGB2BGR)
-            # cv2.imshow("Live Inference", process_image_bgr)
-
-            
-            # if cv2.waitKey(1) & 0xFF == ord('q'):
-            #     print("[Info] Quit signal received.")
-            #     break
-
-            # tracker.save_current_state(output_dir=output_dir, raw_image=frame_rgb)
-
-            frame_idx += 1
-
-            if frame_idx >= max_frames:
-                print(f"[Info] Reached max_frames {max_frames}. Stopping.")
-                break
-
-
-    except KeyboardInterrupt:
-        print("[Info] Interrupted by user (Ctrl+C).")
-        
-        
-    
-if __name__ == "__main__":
-    main()

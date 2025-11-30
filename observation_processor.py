@@ -20,36 +20,36 @@ from tf2_ros import TransformException
 from std_msgs.msg import Header
 from sensor_msgs.msg import PointCloud2, PointField
 
-import argparse
-from types import SimpleNamespace
-import yaml
-import torch
-import sys
+# import argparse
+# from types import SimpleNamespace
+# import yaml
+# import torch
+# import sys
 import traceback
 
 from concurrent.futures import ThreadPoolExecutor
 from visualization_msgs.msg import Marker, MarkerArray
 from grounded_sam2_tracking_baseline import IncrementalObjectTracker
 import colorsys
-from scipy.spatial.transform import Rotation
-from scipy.ndimage import binary_erosion
-from sklearn.cluster import DBSCAN
-from skimage.morphology import binary_dilation, disk
-import open3d as o3d
-from scipy.spatial import KDTree
+# from scipy.spatial.transform import Rotation
+# from scipy.ndimage import binary_erosion
+# from sklearn.cluster import DBSCAN
+# from skimage.morphology import binary_dilation, disk
+# import open3d as o3d
+# from scipy.spatial import KDTree
 from dynamic_scene_graph import DynamicSceneGraph
 
-from pathlib import Path
-from boxmot import BoostTrack
-from torchvision.models.detection import (
-    fasterrcnn_resnet50_fpn_v2,
-    FasterRCNN_ResNet50_FPN_V2_Weights as Weights
-)
+# from pathlib import Path
+# from boxmot import BoostTrack
+# from torchvision.models.detection import (
+#     fasterrcnn_resnet50_fpn_v2,
+#     FasterRCNN_ResNet50_FPN_V2_Weights as Weights
+# )
 
-from boxmot import StrongSort
+# from boxmot import StrongSort
 import colorsys, hashlib
-
-import cv2 as cv
+from std_msgs.msg import String
+# import cv2 as cv
 
 
 class ObservationSubscriber(Node):
@@ -72,6 +72,13 @@ class ObservationSubscriber(Node):
             queue_size=10,
             slop=0.01)  # 允许的时间差(秒)
         self.ts.registerCallback(self.sync_callback)
+
+        self.subscription = self.create_subscription(
+            String,
+            '/query_trigger',
+            self.query_listener_callback,
+            10
+        )
         
         # 单独订阅相机信息
         self.subscribe_info = self.create_subscription(CameraInfo, '/camera_info', self.camera_info_callback, 10) # 10 means save latest 10 data in the queue
@@ -82,11 +89,7 @@ class ObservationSubscriber(Node):
         # self.subscribe_nav_map = self.create_subscription(OccupancyGrid, '/global_costmap/costmap', self.nav_map_callback, 10)
 
         # 创建点云发布者
-        self.publish_cloud = self.create_publisher(PointCloud2, '/point_cloud', 10)
-
         self.publish_inst_cloud = self.create_publisher(PointCloud2, '/instance_point_cloud', 10)
-
-        self.publish_cloud_gt = self.create_publisher(PointCloud2, '/point_cloud_gt', 10)
 
         # 创建标签发布
         self.publish_node_labels = self.create_publisher(MarkerArray, '/scene_graph_node_labels', 10)
@@ -112,7 +115,6 @@ class ObservationSubscriber(Node):
         self.camera_info_received = False
     # set scene graph
 
-        self.step = 0
         self.observation_step = 0
         self.initialize = True
 
@@ -138,15 +140,17 @@ class ObservationSubscriber(Node):
         self.rgb_weight = 640
         
         # Parameter settings
-        self.output_dir = "./outputs/isaacsim/"
-        self.detection_prompt = "person. chair. table. refrigerator. display screen."
+        self.detection_prompt = "person. chair."
         self.dynamic_scene_graph = DynamicSceneGraph()
-
-        os.makedirs(self.output_dir, exist_ok=True)
 
         self.processor = ThreadPoolExecutor(max_workers=1)
 
         print("done initialize ObservationSubscriber")
+
+    def query_listener_callback(self, msg: String):
+        text = msg.data
+        if text.lower() != "no":
+            self.dynamic_scene_graph.get_query = text
 
     def publish_nav_goal(self, nav_goal):
         msg = PointStamped()
@@ -218,8 +222,6 @@ class ObservationSubscriber(Node):
         返回:
             (R, G, B): 0-255范围的整数元组
         """
-        # 将字符串转换为哈希值，确保均匀分布
-        import hashlib
         
         # 使用MD5哈希生成均匀分布的整数
         hash_obj = hashlib.md5(text.encode('utf-8'))
@@ -537,8 +539,8 @@ class ObservationSubscriber(Node):
             obj_point_cloud = obj["point_cloud"][max(obj["point_cloud"].keys())]
             
             if obj["id"] == target_object:
-                print(f"<<--<< Target Object Position >>-->> {obj_bbox_center} | extent >>-->> {obj_bbox_extent}")
-                print("persons_amount:", persons_amount)
+                # print(f"<<--<< Target Object Position >>-->> {obj_bbox_center} | extent >>-->> {obj_bbox_extent}")
+                # print("persons_amount:", persons_amount)
                 bbox_list.append((np.asarray(obj_bbox_center), np.asarray(obj_bbox_extent), 0, True))
 
             else:
@@ -568,8 +570,6 @@ class ObservationSubscriber(Node):
             edge_labels_array.markers.append(label_e)
             edge_arrows_array.markers.append(arrow_e)
 
-
-        # self.tracker.save_current_state(output_dir=self.output_dir, raw_image=rgb)
 
         if inst_pcld_list:
             merged_inst_cloud = self.combine_point_clouds(inst_pcld_list)
@@ -603,9 +603,8 @@ class ObservationSubscriber(Node):
 
             observation_count, play_cycle = self.dynamic_scene_graph.build_dynamic_scene_graph(observations)
 
-            self.visualize_dynamic_scene_graph(observation_count, play_cycle, "jar_1")
+            self.visualize_dynamic_scene_graph(observation_count, play_cycle, "none")
 
-            self.step += 1
 
         except Exception as e:
             self.get_logger().error(f"Error initializing mapping: {str(e)}")

@@ -14,8 +14,6 @@ from utils.mask_dictionary_model import MaskDictionaryModel, ObjectInfo
 from utils.track_utils import sample_points_from_masks
 from utils.video_utils import create_video_from_images
 
-import time
-
 # Setup environment
 torch.autocast(device_type="cuda", dtype=torch.bfloat16).__enter__()
 if torch.cuda.get_device_properties(0).major >= 8:
@@ -450,7 +448,7 @@ class IncrementalObjectTracker:
         # Step 5: Annotate image
         annotated_frame = image.copy()
         mask_annotator = sv.MaskAnnotator()
-        box_annotator = sv.BoundingBoxAnnotator()
+        box_annotator = sv.BoxAnnotator()
         label_annotator = sv.LabelAnnotator()
 
         annotated_frame = mask_annotator.annotate(annotated_frame, detections)
@@ -485,7 +483,7 @@ def main():
         prompt_text=prompt_text,
         detection_interval=detection_interval,
     )
-    tracker.set_prompt("cup.")
+    tracker.set_prompt("person.")
 
     # Open the camera (or replace with local video file, e.g., cv2.VideoCapture("video.mp4"))
     cap = cv2.VideoCapture(0)
@@ -506,7 +504,6 @@ def main():
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             print(f"[Frame {frame_idx}] Processing live frame...")
             process_image = tracker.add_image(frame_rgb)
-            time.sleep(0.3)
 
             if process_image is None or not isinstance(process_image, np.ndarray):
                 print(f"[Warning] Skipped frame {frame_idx} due to empty result.")

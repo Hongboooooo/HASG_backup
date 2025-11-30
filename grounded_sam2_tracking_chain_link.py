@@ -207,8 +207,10 @@ class IncrementalObjectTracker:
     def __init__(
         self,
         grounding_model_id="IDEA-Research/grounding-dino-tiny",
-        sam2_model_cfg="configs/sam2.1/sam2.1_hiera_b+.yaml",
-        sam2_ckpt_path="./checkpoints/sam2.1_hiera_base_plus.pt",
+        # sam2_model_cfg="configs/sam2.1/sam2.1_hiera_b+.yaml",
+        # sam2_ckpt_path="./checkpoints/sam2.1_hiera_base_plus.pt",
+        sam2_model_cfg="configs/sam2.1/sam2.1_hiera_t.yaml",
+        sam2_ckpt_path="./checkpoints/sam2.1_hiera_tiny.pt",
         device="cuda",
         prompt_text="car.",
         detection_interval=20,
@@ -1046,7 +1048,7 @@ class IncrementalObjectTracker:
         # Step 5: Annotate image
         annotated_frame = image.copy()
         mask_annotator = sv.MaskAnnotator()
-        box_annotator = sv.BoundingBoxAnnotator()
+        box_annotator = sv.BoxAnnotator()
         label_annotator = sv.LabelAnnotator()
 
         annotated_frame = mask_annotator.annotate(annotated_frame, detections)

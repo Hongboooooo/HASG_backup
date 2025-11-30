@@ -47,4 +47,28 @@ if got object navigation task:
     target_position = G[target_ID].target_position
 
 
+# per frame average time with cuml RGB_x86 old
+[Frame 388] points_downsample_time_average: 0.005843997616128823
+[Frame 388] points_process_time_average: 0.006120630760782773
+[Frame 388] target_process_time_average: 0.006212604414556444
+[Frame 388] total_time_average: 0.26560824986585635
 
+# per frame average time with open3d x86 old
+[Frame 388] points_downsample_time_average: 0.006931477600766211
+[Frame 388] points_process_time_average: 0.009391222417969065
+[Frame 388] target_process_time_average: 0.00514329770176681
+[Frame 388] total_time_average: 0.26734896849111184
+
+# per frame average time with Jetson open3d
+[Frame 388] points_downsample_time_average: 0.01813743225077993
+[Frame 388] points_process_time_average: 0.031886306005654876
+[Frame 388] target_process_time_average: 0.012387032361374688
+[Frame 388] Dino_&_SAM2_time_average: 1.1745411477138086
+[Frame 388] total_time_average: 1.3180153191704111
+
+# per frame average time with x86 cuml
+[Frame 388] points_downsample_time_average: 0.004947969593952612
+[Frame 388] points_process_time_average: 0.005506545612492512
+[Frame 388] target_process_time_average: 0.0049985149472030165
+[Frame 388] Dino_&_SAM2_time_average: 0.21360966901189274
+[Frame 388] total_time_average: 0.25066938289662

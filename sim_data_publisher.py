@@ -14,6 +14,7 @@ from sensor_msgs.msg import PointCloud2, PointField, CameraInfo
 from geometry_msgs.msg import TransformStamped, Point, PointStamped, PoseStamped
 from std_msgs.msg import Header
 from rclpy.qos import qos_profile_sensor_data
+from std_msgs.msg import String
 
 
 class SimDataPublisher(Node):
@@ -21,6 +22,7 @@ class SimDataPublisher(Node):
         super().__init__('image_publisher')
         self.image_publisher = self.create_publisher(Image, 'sim_image', 10)
         self.depth_publisher = self.create_publisher(Image, 'sim_depth', 10)
+        self.query_publisher = self.create_publisher(String, '/query_trigger', 10)
         # self.image_publisher = self.create_publisher(Image, 'sim_image', 10)
         self.bridge = CvBridge()
         self.sorted_names = []
@@ -34,7 +36,7 @@ class SimDataPublisher(Node):
 
         self.tf_broadcaster = TransformBroadcaster(self)
 
-    
+        self.finished = False
         
     #camera parameter IsaacSim 360x640
         # self.data_folder = "./sim_data/hospital_tri_reid"
@@ -173,7 +175,11 @@ class SimDataPublisher(Node):
         # 循环播放
         if self.current_index >= len(self.image_files):
             self.current_index = 0
-            rclpy.shutdown()
+            query_msg = String()
+            query_msg.data = "Where is the cup last used by the woman?"
+            self.query_publisher.publish(query_msg)
+            self.get_logger().info(f'Publishing: "{query_msg.data}"')
+            self.finished = True
             return
             
         try:
@@ -213,20 +219,23 @@ class SimDataPublisher(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    
+
     sim_data_publisher = SimDataPublisher()
     sim_data_publisher.load_data(sim_data_publisher.data_folder)
-    # sim_data_publisher.start_publishing()
-    
+
     try:
-        rclpy.spin(sim_data_publisher)
+        while rclpy.ok() and not sim_data_publisher.finished:
+            rclpy.spin_once(sim_data_publisher, timeout_sec=0.1)
     except KeyboardInterrupt:
         pass
-    finally:
-        if sim_data_publisher.timer is not None:
-            sim_data_publisher.timer.cancel()
-        sim_data_publisher.destroy_node()
-        rclpy.shutdown()
+
+    # 停止 timer
+    if sim_data_publisher.timer is not None:
+        sim_data_publisher.timer.cancel()
+
+    sim_data_publisher.destroy_node()
+    rclpy.shutdown()
+
 
 
 
